@@ -275,11 +275,11 @@ struct Device::Impl {
         bool shaderBufferFloat32AtomicAdd = false;
         
         bool hostQueryReset = false;
+        bool bufferDeviceAddress = false;
 #ifdef EVA_ENABLE_PERFORMANCE_QUERY
         bool performanceCounterQueryPools = false;
 #endif
 #ifdef EVA_ENABLE_RAYTRACING
-        bool bufferDeviceAddress = false;
         bool accelerationStructure = false;
         bool rayTracingPipeline = false;
 #endif
@@ -970,6 +970,12 @@ Device Runtime::createDevice(const DeviceSettings& settings)
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES,
     });
 
+    // Provided by VK_VERSION_1_2. This is required by BDA-backed compute
+    // buffers even when raytracing is disabled.
+    auto& qBDA = queryChain.add(VkPhysicalDeviceBufferDeviceAddressFeatures{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+    });
+
     // Provided by VK_EXT_shader_atomic_float
     auto* qAtomicFloat = !supportsExt(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME)
         ? nullptr : &queryChain.add(VkPhysicalDeviceShaderAtomicFloatFeaturesEXT{
@@ -997,16 +1003,10 @@ Device Runtime::createDevice(const DeviceSettings& settings)
 #endif
 
 #ifdef EVA_ENABLE_RAYTRACING
-    VkPhysicalDeviceBufferDeviceAddressFeatures* qBDA = nullptr;
     VkPhysicalDeviceAccelerationStructureFeaturesKHR* qAccelStruct = nullptr;
     VkPhysicalDeviceRayTracingPipelineFeaturesKHR* qRtPipeline = nullptr;
     if (settings.enableRaytracing)
     {
-        // Provided by VK_VERSION_1_2
-        qBDA = !supportsExt(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)
-            ? nullptr : &queryChain.add(VkPhysicalDeviceBufferDeviceAddressFeatures{
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
-            });
         // Provided by VK_KHR_acceleration_structure
         qAccelStruct = !supportsExt(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)
             ? nullptr : &queryChain.add(VkPhysicalDeviceAccelerationStructureFeaturesKHR{
@@ -1129,6 +1129,14 @@ Device Runtime::createDevice(const DeviceSettings& settings)
         enabledFeatures.hostQueryReset = true;
     }
 
+    if (!qBDA.bufferDeviceAddress)
+        throw std::runtime_error("The selected physical device does not support bufferDeviceAddress, which is required by the runtime.");
+    chain.add(VkPhysicalDeviceBufferDeviceAddressFeatures{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+        .bufferDeviceAddress = VK_TRUE,
+    });
+    enabledFeatures.bufferDeviceAddress = true;
+
 #ifdef EVA_ENABLE_PERFORMANCE_QUERY
     // Provided by VK_KHR_performance_query
     if (qPerfQuery)
@@ -1149,21 +1157,6 @@ Device Runtime::createDevice(const DeviceSettings& settings)
 #ifdef EVA_ENABLE_RAYTRACING
     if (settings.enableRaytracing)
     {
-        // Provided by VK_VERSION_1_2
-        if (qBDA)
-        {
-            reqExtentions.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
-
-            if (qBDA->bufferDeviceAddress)
-            {
-                chain.add(VkPhysicalDeviceBufferDeviceAddressFeatures{
-                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
-                    .bufferDeviceAddress = VK_TRUE,
-                });
-                enabledFeatures.bufferDeviceAddress = true;
-            }
-        }
-
         // Provided by VK_KHR_acceleration_structure
         if (qAccelStruct)
         {
@@ -1428,6 +1421,20 @@ Device Runtime::createDevice(const DeviceSettings& settings)
         pImpl->rtProps.minAccelerationStructureScratchOffsetAlignment = accelStructProps.minAccelerationStructureScratchOffsetAlignment;
     }
 #endif
+
+    // BDA is core in Vulkan 1.2+, while older stacks expose the KHR suffix.
+    // Compute-only Llama3 paths use shader-device-address buffers without
+    // raytracing, so load this entry point independently of raytracing setup.
+    if (vkGetBufferDeviceAddressKHR_ == nullptr)
+    {
+        vkGetBufferDeviceAddressKHR_ =
+            (PFN_vkGetBufferDeviceAddressKHR)vkGetDeviceProcAddr(vkDevice, "vkGetBufferDeviceAddress");
+        if (vkGetBufferDeviceAddressKHR_ == nullptr)
+        {
+            vkGetBufferDeviceAddressKHR_ =
+                (PFN_vkGetBufferDeviceAddressKHR)vkGetDeviceProcAddr(vkDevice, "vkGetBufferDeviceAddressKHR");
+        }
+    }
 
 #ifdef EVA_ENABLE_PERFORMANCE_QUERY
     // VK_KHR_performance_query function pointers
@@ -2782,8 +2789,8 @@ size_t std::hash<eva::ShaderStage>::operator()(const eva::ShaderStage& stage) co
 ComputePipeline Device::createComputePipeline(const ComputePipelineCreateInfo& info)
 {
     ShaderModule csModule;
-    // const bool useReflect = !info.layout.has_value(); 
-    const bool useReflect = true; // force reflection for workgroup size extraction
+    const bool skipReflect = info.layout.has_value() && info.workgroupSize.has_value();
+    const bool useReflect = !skipReflect;
 
     bool createTempModule = false;
 
@@ -2801,27 +2808,43 @@ ComputePipeline Device::createComputePipeline(const ComputePipelineCreateInfo& i
         createTempModule = true;
     }
 
-    EVA_ASSERT(csModule.hasReflect());
-
-    auto [sizeX, sizeY, sizeZ] = extractWorkGroupSize(csModule.impl().pModule);
-
+    uint32_t sizeX = 1;
+    uint32_t sizeY = 1;
+    uint32_t sizeZ = 1;
     PipelineLayout layout;
-    if (info.layout.has_value()) 
+    if (skipReflect)
     {
+        const auto& wgSize = info.workgroupSize.value();
+        sizeX = wgSize[0];
+        sizeY = wgSize[1];
+        sizeZ = wgSize[2];
         layout = info.layout.value();
-    } 
-    else 
+    }
+    else
     {
-        auto layoutDesc = csModule.extractPipelineLayoutDesc();
-        if (info.autoLayoutAllowAllStages) 
+        EVA_ASSERT(csModule.hasReflect());
+        auto wgSize = extractWorkGroupSize(csModule.impl().pModule);
+        sizeX = wgSize[0];
+        sizeY = wgSize[1];
+        sizeZ = wgSize[2];
+
+        if (info.layout.has_value())
         {
-            for (auto& [setId, setLayout] : layoutDesc.setLayouts) 
-                for (auto& [bindId, binding] : setLayout.bindings) 
-                    binding.stageFlags = SHADER_STAGE::ALL;
-            if (layoutDesc.pushConstant)
-                layoutDesc.pushConstant->stageFlags = SHADER_STAGE::ALL;
+            layout = info.layout.value();
         }
-        layout = createPipelineLayout(std::move(layoutDesc));
+        else
+        {
+            auto layoutDesc = csModule.extractPipelineLayoutDesc();
+            if (info.autoLayoutAllowAllStages)
+            {
+                for (auto& [setId, setLayout] : layoutDesc.setLayouts)
+                    for (auto& [bindId, binding] : setLayout.bindings)
+                        binding.stageFlags = SHADER_STAGE::ALL;
+                if (layoutDesc.pushConstant)
+                    layoutDesc.pushConstant->stageFlags = SHADER_STAGE::ALL;
+            }
+            layout = createPipelineLayout(std::move(layoutDesc));
+        }
     }
 
     const auto& spec = info.csStage.specialization;
@@ -3182,6 +3205,8 @@ Buffer Device::createBuffer(const BufferCreateInfo& info)
 
     if ((uint32_t)info.usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
     {
+        if (vkGetBufferDeviceAddressKHR_ == nullptr)
+            throw std::runtime_error("vkGetBufferDeviceAddress is unavailable for a SHADER_DEVICE_ADDRESS buffer.");
         VkBufferDeviceAddressInfo addressInfo{
             .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
             .buffer = vkHandle

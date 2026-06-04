@@ -2,6 +2,7 @@
 #define EVA_RUNTIME_H
 
 #include <vector>
+#include <array>
 #include <map>
 #include <string>
 #include <variant>
@@ -1069,6 +1070,7 @@ struct ComputePipelineCreateInfo {
     ShaderStage csStage;
     std::optional<PipelineLayout> layout;
     bool autoLayoutAllowAllStages = false;
+    std::optional<std::array<uint32_t, 3>> workgroupSize;
 };
 
 
